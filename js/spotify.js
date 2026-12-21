@@ -154,11 +154,26 @@ export async function playlistSongs(playlistId, onProgress) {
 }
 
 // ---------- playback ----------
+// Find the phone's Spotify app. While the app is in the background, an iPhone often drops
+// out of Spotify's device list even though it can still play, so try every way of reaching it
+// before saying it's asleep.
 async function findAppDevice() {
   const data = await api('/me/player/devices');
   const list = (data && data.devices) || [];
   const d = list.find(x => x.type === 'Smartphone') || list.find(x => x.is_active) || list[0];
-  if (!d) {
+  if (d) { store.set('hotw_device', d.id); return d.id; }
+  // Not listed: does Spotify still say something is connected?
+  const st = await playerState();
+  if (st && st.device && st.device.id) { store.set('hotw_device', st.device.id); return st.device.id; }
+  // Wake the phone we used before by moving playback to it.
+  const last = store.get('hotw_device');
+  if (last) {
+    try {
+      await api('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [last], play: false }) });
+      return last;
+    } catch {}
+  }
+  {
     const e = new Error('Spotify isn’t ready on this phone. Open the Spotify app, play any song for a second, pause it, come back, and tap Reconnect.');
     e.noDevice = true;
     throw e;
@@ -202,18 +217,32 @@ async function playerState() {
   try { return await api('/me/player'); } catch { return null; }
 }
 
-// Retry once after reconnecting when Spotify refuses (403) or lost the device (404).
+// When Spotify refuses (403) or lost the device (404), try again: on the device Spotify
+// reports, then with no device named (Spotify then uses whatever is active), then after
+// looking for the phone from scratch.
 async function command(fn) {
   try { return await fn(); } catch (e) {
     if (![403, 404, 502, 503].includes(e.status)) throw e;
     const st = await playerState();
-    if (!st || !st.device) { deviceId = null; await connect(); } else deviceId = st.device.id;
+    if (st && st.device && st.device.id) {
+      deviceId = st.device.id;
+      try { return await fn(); } catch {}
+    }
+    if (mode === 'app') {
+      deviceId = null;
+      try { return await fn(); } catch {}
+    }
+    deviceId = null;
+    await connect();
     return await fn();
   }
 }
 
 export async function playSong(uri, durationMs, skipIntro) {
-  if (!deviceId) await connect();
+  if (!deviceId) {
+    try { await connect(); }
+    catch (e) { if (!e.noDevice || mode !== 'app') throw e; } // still try: Spotify may play on its active device
+  }
   if (mode === 'browser' && sdkPlayer && sdkPlayer.activateElement) await sdkPlayer.activateElement();
   currentUri = uri;
   const offset = skipIntro && durationMs > 90000 ? 30000 : 0;

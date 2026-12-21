@@ -738,7 +738,8 @@ function game() {
     b.textContent = ctx.playing ? '❚❚' : '▶';
     b.classList.toggle('paused', !ctx.playing);
     b.setAttribute('aria-label', ctx.playing ? 'Pause' : 'Play');
-    $('playStatus').textContent = ctx.playing ? 'Playing' : 'Paused';
+    $('playStatus').textContent = ctx.playing ? 'Playing'
+      : 'Paused. On an iPhone, Spotify falls asleep about a minute after pausing. To talk between songs, turn the car volume down instead.';
   }
   function bindPlaybar() {
     paintPlay();
