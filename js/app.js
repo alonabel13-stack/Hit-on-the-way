@@ -643,13 +643,14 @@ function game() {
 
   const draftKey = d => `hotw_draft_${s.code}_${d.round_no}`;
 
-  // Confetti behind the page once per round, when this phone's player scored.
+  // Confetti on every phone once at the end of each round. More points, more confetti.
   function celebrate(d) {
-    if (d.state !== 'reveal' || !d.me) return;
-    const a = (d.answers || []).find(x => x.player_id === d.me.id);
-    const pts = pointsOf(a);
+    if (d.state !== 'reveal') return;
     const k = `hotw_confetti_${s.code}_${d.round_no}`;
-    if (pts > 0 && !store.get(k)) { store.set(k, '1'); confetti(pts); }
+    if (store.get(k)) return;
+    store.set(k, '1');
+    const a = d.me ? (d.answers || []).find(x => x.player_id === d.me.id) : null;
+    confetti(Math.max(1, pointsOf(a)));
   }
 
   async function tick() {
