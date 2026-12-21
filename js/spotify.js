@@ -118,6 +118,13 @@ export function parsePlaylistId(text) {
   return m ? m[1] : null;
 }
 
+// Up to 10 tracks matching a search (Spotify's limit), or [] when not signed in.
+export async function searchTracks(q) {
+  if (!isSignedIn()) return [];
+  const r = await api('/search?type=track&limit=10&q=' + encodeURIComponent(q));
+  return (r && r.tracks && r.tracks.items) || [];
+}
+
 export async function playlistName(playlistId) {
   const p = await api(`/playlists/${playlistId}?fields=name`);
   return (p && p.name) || 'Playlist';

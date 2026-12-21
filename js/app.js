@@ -1,7 +1,7 @@
 import { CONFIG, isConfigured } from './config.js';
 import { rpc } from './db.js';
 import * as sp from './spotify.js';
-import { originalYear, sleep } from './musicbrainz.js';
+import { findOriginal, sleep } from './musicbrainz.js';
 import { confetti } from './confetti.js';
 import { avatarSvg, avatarPickerHtml, bindAvatarPicker, markTaken, randomAvatar } from './avatars.js';
 
@@ -332,14 +332,15 @@ async function library() {
         for (const s of batch) {
           if (stop) break;
           let y;
-          try { y = await originalYear(s.title, s.artists); failures = 0; }
+          let found;
+          try { found = await findOriginal(s.title, s.artists, sp.searchTracks); y = found && found.year; failures = 0; }
           catch (e) {
             failures++;
             if (failures >= 5) throw new Error('Couldn’t reach MusicBrainz. Try again later.');
             await sleep(3000);
             continue;
           }
-          await rpc('hotw_set_found_year', { p_key: libKey(), p_id: s.id, p_found: y });
+          await rpcMaybeAvatar('hotw_set_found_year', { p_key: libKey(), p_id: s.id, p_found: y, p_album: found && found.album }, 'p_album');
           if (y && (!s.year || y < s.year)) changed++;
           done++; show();
           await sleep(1100);
@@ -781,9 +782,21 @@ function game() {
     }
   };
 
+  // A song nobody has checked yet: find its original year while everyone guesses, so the
+  // reveal never uses a compilation's year. Silent: on any failure the song keeps its year.
+  async function checkYearNow(song) {
+    if (!libKey()) return;
+    try {
+      const found = await findOriginal(song.title, song.artists, sp.searchTracks);
+      await rpcMaybeAvatar('hotw_set_found_year',
+        { p_key: libKey(), p_id: song.id, p_found: found && found.year, p_album: found && found.album }, 'p_album');
+    } catch {}
+  }
+
   async function startNextSong(btn, errEl) {
     return act(btn, errEl, async () => {
       const r = await rpc('hotw_next_round', { p_admin_token: s.admin_token });
+      if (!r.finished && r.check_year) checkYearNow(r.check_year);
       if (!r.finished) {
         ctx.uri = r.spotify_uri;
         store.del(`hotw_draft_${s.code}_${r.round_no}`);
