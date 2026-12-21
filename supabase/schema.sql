@@ -97,6 +97,10 @@ create table if not exists answers (
   unique (round_id, player_id)
 );
 
+-- Added later: which version of the original-year lookup checked this song. Version 2
+-- skips compilations and live albums and also asks Spotify; songs below it get checked again.
+alter table songs add column if not exists year_v int not null default 0;
+
 -- Added later: each player's cartoon avatar (see js/avatars.js).
 alter table players add column if not exists avatar text;
 
@@ -194,9 +198,35 @@ $$;
 
 -- Does a guess match any of the accepted answers?
 -- Short answers (4 letters or fewer) must match exactly; longer ones need 80% similarity.
+-- How a name sounds, as a short string of consonants, written the same way in Hebrew and in
+-- English letters: "Queen" and "קווין" both give "kn", "Beatles" and "ביטלס" give "btls".
+-- Input is already normalized (hotw_norm), with its spaces.
+create or replace function hotw_sound(t text) returns text
+language plpgsql immutable set search_path = public, extensions, pg_temp as $$
+declare s text := coalesce(t, '');
+begin
+  -- Hebrew: a double vav is a consonant (v/w); a single vav, yod, alef, he and ayin are vowels.
+  s := replace(s, 'וו', 'b');
+  s := regexp_replace(s, '(^| )ו', '\1b', 'g');   -- "ו" starting a word is "ve": אני ואתה
+  s := replace(s, ' ', '');
+  s := translate(s, 'בגדזחטכלמנסעפצקרשתאהוי', 'bgdzktklmnsrpzkrst');
+  -- English spellings of the same sounds.
+  s := replace(s, 'ph', 'p'); s := replace(s, 'sch', 's'); s := replace(s, 'ch', 'k');
+  s := replace(s, 'ck', 'k'); s := replace(s, 'sh', 's'); s := replace(s, 'th', 't');
+  s := replace(s, 'ts', 'z'); s := replace(s, 'tz', 'z'); s := replace(s, 'qu', 'kb');
+  s := replace(s, 'x', 'ks');
+  s := regexp_replace(s, 'c([eiy])', 's\1', 'g');   -- soft c: Beyonce, Celine
+  s := translate(s, 'cqjwfv', 'kkgbpb');
+  -- Vowels and h are written differently in each language, so leave them out.
+  s := regexp_replace(s, '[aeiouyh]', '', 'g');
+  s := regexp_replace(s, '(.)\1+', '\1', 'g');
+  return s;
+end $$;
+
 create or replace function hotw_match(guess text, accepted text[]) returns boolean
 language plpgsql stable set search_path = public, extensions, pg_temp as $$
-declare g text := replace(hotw_norm(guess), ' ', ''); a text; n text;
+declare g text := replace(hotw_norm(guess), ' ', ''); a text; n text; gs text; ns text;
+        gsound text := hotw_sound(hotw_norm(guess));
 begin
   if g = '' then return false; end if;
   foreach a in array coalesce(accepted, '{}') loop
@@ -206,6 +236,17 @@ begin
       if g = n then return true; end if;
     elsif hotw_similarity(g, n) >= 0.8 then
       return true;
+    end if;
+    -- Written in the other language (Hebrew letters for an English name, or the other way):
+    -- compare how they sound. Short names must sound exactly the same.
+    if (g ~ '[א-ת]') <> (n ~ '[א-ת]') then
+      gs := gsound; ns := hotw_sound(hotw_norm(a));
+      if length(ns) >= 2 and gs = ns then return true; end if;
+      -- A vav can be a vowel or a "w", so also compare without it: קוין or קווין for Queen.
+      if length(replace(ns, 'b', '')) >= 2 and replace(gs, 'b', '') = replace(ns, 'b', '') then return true; end if;
+      if length(ns) >= 2 and length(gs) >= 2 then
+        if length(ns) >= 4 and hotw_similarity(gs, ns) >= 0.75 then return true; end if;
+      end if;
     end if;
   end loop;
   return false;
@@ -339,7 +380,7 @@ begin
       'songs', (select count(*) from playlist_songs ps join songs s on s.id = ps.song_id
                 where ps.playlist_id = p.id and not s.hidden),
       'years_to_check', (select count(*) from playlist_songs ps join songs s on s.id = ps.song_id
-                where ps.playlist_id = p.id and not s.year_checked)
+                where ps.playlist_id = p.id and s.year_v < 2)
     ) order by p.name)
     from playlists p), '[]'::jsonb);
 end $$;
@@ -376,7 +417,7 @@ language plpgsql security definer set search_path = public, extensions, pg_temp 
 begin
   perform hotw_check_key(p_key);
   update songs set
-    year = p_year, year_checked = true,
+    year = p_year, year_checked = true, year_v = 2,  -- a year typed by hand is never changed
     album = coalesce(nullif(btrim(p_album), ''), album),
     title_alts = coalesce(p_title_alts, '{}'),
     artist_alts = coalesce(p_artist_alts, '{}'),
@@ -392,19 +433,29 @@ begin
   perform hotw_check_key(p_key);
   return coalesce((
     select jsonb_agg(jsonb_build_object('id', id, 'title', title, 'artists', artists, 'year', year))
-    from (select * from songs where not year_checked order by created_at limit p_limit) s
+    from (select * from songs where year_v < 2 order by created_at limit p_limit) s
   ), '[]'::jsonb);
 end $$;
 
--- Record a year lookup. Only moves the year earlier (remasters and compilations are later).
-create or replace function hotw_set_found_year(p_key text, p_id uuid, p_found int) returns void
+-- Record an original-release lookup. Only moves the year earlier (remasters and compilations
+-- are later). When it does and the original album is known, that album becomes the answer,
+-- and the compilation's name still counts as right.
+drop function if exists hotw_set_found_year(text, uuid, int);
+create or replace function hotw_set_found_year(p_key text, p_id uuid, p_found int, p_album text default null)
+returns void
 language plpgsql security definer set search_path = public, extensions, pg_temp as $$
+declare s songs; earlier boolean; alb text := nullif(btrim(left(coalesce(p_album, ''), 200)), '');
 begin
   perform hotw_check_key(p_key);
+  select * into s from songs where id = p_id;
+  if s.id is null or s.year_v >= 2 then return; end if;
+  earlier := p_found is not null and p_found > 1900 and (s.year is null or p_found < s.year);
   update songs set
-    year = case when p_found is not null and p_found > 1900 and (year is null or p_found < year)
-                then p_found else year end,
-    year_checked = true
+    year = case when earlier then p_found else year end,
+    album = case when earlier and alb is not null then alb else album end,
+    album_alts = case when earlier and alb is not null and lower(alb) <> lower(album)
+                      then array_append(album_alts, album) else album_alts end,
+    year_checked = true, year_v = 2
   where id = p_id;
 end $$;
 
@@ -516,8 +567,11 @@ begin
 
   insert into rounds(game_id, round_no, song_id) values (g.id, g.round_no + 1, s.id) returning id into rid;
   update games set round_no = round_no + 1, state = 'guessing', updated_at = now() where id = g.id;
+  -- check_year: the host phone looks up the original year while everyone guesses.
   return jsonb_build_object('finished', false, 'round_no', g.round_no + 1,
-                            'spotify_uri', s.spotify_uri, 'duration_ms', s.duration_ms);
+                            'spotify_uri', s.spotify_uri, 'duration_ms', s.duration_ms,
+                            'check_year', case when s.year_v < 2 then jsonb_build_object(
+                              'id', s.id, 'title', s.title, 'artists', s.artists) end);
 end $$;
 
 -- The current song's URI again, for the admin's play button after a reconnect.
@@ -762,7 +816,7 @@ begin
       'hotw_list_songs(text,uuid,text)',
       'hotw_update_song(text,uuid,int,text,text[],text[],text[],boolean)',
       'hotw_years_to_check(text,int)',
-      'hotw_set_found_year(text,uuid,int)',
+      'hotw_set_found_year(text,uuid,int,text)',
       'hotw_create_game(text,uuid[],int,text,text)',
       'hotw_join(text,text,text)',
       'hotw_taken_avatars(text)',
